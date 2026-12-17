@@ -2,6 +2,7 @@ const express = require("express");
 const cors = require("cors");
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -30,12 +31,29 @@ function getOrCreateUser(db, userId, firstName = "Игрок") {
       balance: 1000,
       totalBets: 0,
       totalWins: 0,
-      history: []
+      history: [],
+      processedTx: {}
     };
   } else if (firstName) {
     db.users[id].firstName = firstName;
   }
+  if (!db.users[id].processedTx) {
+    db.users[id].processedTx = {};
+  }
+  if (!Array.isArray(db.users[id].history)) {
+    db.users[id].history = [];
+  }
   return db.users[id];
+}
+
+function pushHistory(user, title, amount, kind) {
+  user.history.unshift({
+    title,
+    amount,
+    kind,
+    time: new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })
+  });
+  user.history = user.history.slice(0, 30);
 }
 
 app.get("/", (req, res) => {
@@ -59,13 +77,7 @@ app.post("/api/deposit", (req, res) => {
   const db = loadDB();
   const user = getOrCreateUser(db, userId, firstName);
   user.balance = Number((user.balance + num).toFixed(2));
-  user.history.unshift({
-    title: `Пополнение (${method || "USDT"})`,
-    amount: `+${num.toFixed(2)}`,
-    kind: "neutral",
-    time: new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })
-  });
-  user.history = user.history.slice(0, 30);
+  pushHistory(user, `Пополнение (${method || "USDT"})`, `+${num.toFixed(2)}`, "neutral");
   saveDB(db);
   res.json({ ok: true, user });
 });
@@ -85,13 +97,7 @@ app.post("/api/withdraw", (req, res) => {
     return res.status(400).json({ ok: false, error: "Недостаточно средств" });
   }
   user.balance = Number((user.balance - num).toFixed(2));
-  user.history.unshift({
-    title: `Вывод (${method || "USDT"})`,
-    amount: `-${num.toFixed(2)}`,
-    kind: "neutral",
-    time: new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })
-  });
-  user.history = user.history.slice(0, 30);
+  pushHistory(user, `Вывод (${method || "USDT"})`, `-${num.toFixed(2)}`, "neutral");
   saveDB(db);
   res.json({ ok: true, user });
 });
@@ -121,22 +127,11 @@ app.post("/api/bet/dice", (req, res) => {
     payout = Number((betNum * mult).toFixed(2));
     user.balance = Number((user.balance + payout).toFixed(2));
     user.totalWins += 1;
-    user.history.unshift({
-      title: `Кости (${mult.toFixed(2)}x)`,
-      amount: `+${payout.toFixed(2)}`,
-      kind: "win",
-      time: new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })
-    });
+    pushHistory(user, `Кости (${mult.toFixed(2)}x)`, `+${payout.toFixed(2)}`, "win");
   } else {
-    user.history.unshift({
-      title: "Кости (проигрыш)",
-      amount: `-${betNum.toFixed(2)}`,
-      kind: "lose",
-      time: new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })
-    });
+    pushHistory(user, "Кости (проигрыш)", `-${betNum.toFixed(2)}`, "lose");
   }
 
-  user.history = user.history.slice(0, 30);
   saveDB(db);
 
   res.json({
@@ -147,6 +142,89 @@ app.post("/api/bet/dice", (req, res) => {
     payout,
     user
   });
+});
+
+// --- ПРОВАЙДЕРЫ: ЗАПУСК СЕССИИ ---
+app.post("/api/provider/launch", (req, res) => {
+  const { userId, firstName, gameId, mode = "demo" } = req.body || {};
+  if (!userId || !gameId) {
+    return res.status(400).json({ ok: false, error: "Нужны userId и gameId" });
+  }
+
+  const db = loadDB();
+  const user = getOrCreateUser(db, userId, firstName);
+  saveDB(db);
+
+  const sessionToken = crypto.randomBytes(16).toString("hex");
+
+  // Когда подключишь реальный API провайдера/агрегатора,
+  // добавь переменную PROVIDER_LAUNCH_URL в настройках Render
+  const launchUrl = process.env.PROVIDER_LAUNCH_URL
+    ? `${process.env.PROVIDER_LAUNCH_URL}?game=${encodeURIComponent(gameId)}&mode=${encodeURIComponent(mode)}&token=${sessionToken}`
+    : null;
+
+  res.json({
+    ok: true,
+    sessionToken,
+    launchUrl,
+    balance: Number(user.balance || 0),
+    mode
+  });
+});
+
+// --- ПРОВАЙДЕРЫ: БЕСШОВНЫЙ КОШЕЛЁК ---
+app.post("/api/provider/wallet", (req, res) => {
+  const { action, userId, amount = 0, transactionId, gameId = "slot" } = req.body || {};
+  const sum = Number(amount);
+
+  if (!userId || !action) {
+    return res.status(400).json({ ok: false, error: "Некорректный запрос кошелька" });
+  }
+
+  const db = loadDB();
+  const user = getOrCreateUser(db, userId);
+
+  if (transactionId && user.processedTx[transactionId]) {
+    return res.json({
+      ok: true,
+      duplicate: true,
+      balance: Number(user.balance || 0),
+      user
+    });
+  }
+
+  if (action === "balance") {
+    return res.json({ ok: true, balance: Number(user.balance || 0) });
+  }
+
+  if (!Number.isFinite(sum) || sum < 0) {
+    return res.status(400).json({ ok: false, error: "Некорректная сумма" });
+  }
+
+  if (action === "bet") {
+    if (user.balance < sum) {
+      return res.status(400).json({ ok: false, error: "Недостаточно средств" });
+    }
+    user.balance = Number((user.balance - sum).toFixed(2));
+    user.totalBets += 1;
+    pushHistory(user, `Ставка • ${gameId}`, `-${sum.toFixed(2)}`, "lose");
+  } else if (action === "win") {
+    user.balance = Number((user.balance + sum).toFixed(2));
+    user.totalWins += 1;
+    pushHistory(user, `Выигрыш • ${gameId}`, `+${sum.toFixed(2)}`, "win");
+  } else if (action === "refund") {
+    user.balance = Number((user.balance + sum).toFixed(2));
+    pushHistory(user, `Возврат • ${gameId}`, `+${sum.toFixed(2)}`, "win");
+  } else {
+    return res.status(400).json({ ok: false, error: "Неизвестное действие кошелька" });
+  }
+
+  if (transactionId) {
+    user.processedTx[transactionId] = { action, amount: sum, at: Date.now() };
+  }
+
+  saveDB(db);
+  res.json({ ok: true, balance: Number(user.balance || 0), user });
 });
 
 app.listen(PORT, () => {
